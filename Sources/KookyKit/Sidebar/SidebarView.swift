@@ -94,18 +94,14 @@ struct SidebarView: View {
     /// on drop. Lets each row compute whether the drag origin is above or
     /// below it so the drop indicator can flip edges.
     @State private var draggingWorkspaceId: UUID?
-    /// True while a Finder folder drag is hovering the sidebar — gates the
-    /// drop-zone outline so the user sees that releasing here opens a new
-    /// workspace.
-    @State private var isFolderDropTargeted = false
+    @State private var dropHover = SidebarDropHover()
     /// Source workspace ids whose worktree subtree the user collapsed.
     /// Default behaviour is expanded — only ids the user explicitly closed
     /// land here. Ephemeral by design: a kooky relaunch always shows every
     /// worktree on first paint so nothing is hidden by stale state.
     @State private var collapsedParents: Set<UUID> = []
-    /// Active modal sheet (create worktree / confirm-delete worktree).
-    /// Nil = no sheet. Set by row callbacks and an onChange observer that
-    /// watches `store.pendingRemovalRequest` for ⌘⇧W routed via AppDelegate.
+    /// Set only by `presentParkedSheetRequest`; cleared by
+    /// `dismissCurrentSheet` or by SwiftUI itself (Esc / ⌘.).
     @State private var sheet: SidebarSheet?
 
     /// Invisible trailing-edge strip that widens the sidebar by drag —
@@ -196,40 +192,18 @@ struct SidebarView: View {
             if !isCompact { resizeHandle }
         }
         .overlay {
-            // Drop affordance: tinted fill + hairline stroke, inset from the
-            // sidebar edges so the splitter / titlebar don't clip it. Always
-            // in the view tree (alpha-driven) so `easeOut(0.12)` can animate.
-            ZStack {
-                RoundedRectangle(cornerRadius: 8)
-                    .fill(Theme.chromeActive)
-                RoundedRectangle(cornerRadius: 8)
-                    .strokeBorder(Theme.chromeForeground.opacity(0.55), lineWidth: 1)
-            }
-            .padding(Theme.space2)
-            .opacity(isFolderDropTargeted ? 1 : 0)
-            .animation(.easeOut(duration: 0.12), value: isFolderDropTargeted)
-            .allowsHitTesting(false)
+            // Inset from the sidebar edges so the splitter / titlebar don't
+            // clip it.
+            NewWorkspaceDropOutline(store: store, hover: dropHover)
+                .padding(Theme.space2)
         }
         // Files are silently ignored — `GhosttySurfaceView` already handles
         // "drop a file path at the cursor" inside a pane (M5.kk). The outline
         // lights up for any URL drag (SwiftUI's `.dropDestination` can't
         // pre-filter file-vs-folder); file drags release as no-ops.
         .dropDestination(for: URL.self) { urls, _ in
-            // The file tree's rows vend public.file-url drags (a folder row
-            // looks exactly like a Finder drag) and the tree renders inside
-            // this very drop zone — reject drops while it's mounted so a
-            // tree drag released over the sidebar bounces back instead of
-            // minting a workspace. Everywhere the workspace LIST shows —
-            // workspaces mode, compact (the tree never mounts there), any
-            // window — Finder folders still land.
-            guard !fileTreeIsMounted else { return false }
-            let folders = urls.filter(isDirectory)
-            guard !folders.isEmpty else { return false }
-            for folder in folders {
-                store.addWorkspace(workingDirectory: folder)
-            }
-            return true
-        } isTargeted: { isFolderDropTargeted = $0 && !fileTreeIsMounted }
+            handleDroppedURLs(urls, tabOpensWorkspace: true)
+        } isTargeted: { dropHover.outsideList = $0 && !fileTreeIsMounted }
         .sheet(item: $sheet) { current in
             switch current {
             case .createSSHWorkspace:
@@ -318,77 +292,50 @@ struct SidebarView: View {
                 )
             }
         }
-        // ⌘⇧W routes through AppDelegate → store.requestCloseWorkspace,
-        // which parks worktree workspaces in `pendingRemovalRequest` for
-        // the sidebar to pop the confirm sheet on. Identity-keyed so the
-        // observer only fires on a fresh request, not internal renames.
-        .onChange(of: store.pendingRemovalRequest?.id) { _, _ in
-            if let workspace = store.pendingRemovalRequest {
-                sheet = .confirmRemoveWorktree(workspace)
-            }
-        }
-        // Global create requests (currently the command palette). When the
-        // sidebar was hidden, `onAppear` below catches the already-parked
-        // request after AppDelegate makes the sidebar visible.
-        .onChange(of: store.pendingCreateWorktreeRequest?.id) { _, _ in
-            if let workspace = store.pendingCreateWorktreeRequest {
-                sheet = .createWorktree(workspace)
-            }
-        }
-        // SSH-workspace create request (File menu / command palette). Same
-        // parked-while-hidden contract as worktree-create above.
-        .onChange(of: store.pendingCreateSSHWorkspaceRequest) { _, pending in
-            if pending { sheet = .createSSHWorkspace }
-        }
+        // onChange takes a request made while the sidebar is up; onAppear
+        // one parked while it was hidden.
+        .onChange(of: store.pendingRemovalRequest?.id) { _, _ in presentParkedSheetRequest() }
+        .onChange(of: store.pendingCreateWorktreeRequest?.id) { _, _ in presentParkedSheetRequest() }
+        .onChange(of: store.pendingCreateSSHWorkspaceRequest) { _, _ in presentParkedSheetRequest() }
+        .onChange(of: store.pendingCloseOthersRequest?.keeping.id) { _, _ in presentParkedSheetRequest() }
+        .onChange(of: store.pendingCloseSourceRequest?.source.id) { _, _ in presentParkedSheetRequest() }
+        .onAppear { presentParkedSheetRequest() }
         // ⌘W while a sheet is key (AppDelegate can't reach the sheet's
         // `@State` directly) — cancel it exactly like its cancel button.
         .onChange(of: store.sheetDismissRequest) { _, _ in
             dismissCurrentSheet()
         }
-        .onAppear {
-            if let workspace = store.pendingCreateWorktreeRequest {
-                sheet = .createWorktree(workspace)
-            }
-            if store.pendingCreateSSHWorkspaceRequest {
-                sheet = .createSSHWorkspace
-            }
+    }
+
+    /// Present whatever the store parked and empty its slot in the same step
+    /// (the `revealWorkspaceForRename` shape). Esc / ⌘. dismiss through
+    /// SwiftUI without running any kooky code, so a slot left for the
+    /// dismissal to clear would stay filled, and the next same-value request
+    /// would never fire onChange.
+    private func presentParkedSheetRequest() {
+        if store.pendingCreateSSHWorkspaceRequest {
+            store.pendingCreateSSHWorkspaceRequest = false
+            sheet = .createSSHWorkspace
         }
-        // Bulk close-others request — keyed off keeping.id since the
-        // others list can vary in length but each request is anchored
-        // on its keeping workspace.
-        .onChange(of: store.pendingCloseOthersRequest?.keeping.id) { _, _ in
-            if let request = store.pendingCloseOthersRequest {
-                sheet = .confirmCloseOthers(request)
-            }
+        if let workspace = store.pendingCreateWorktreeRequest {
+            store.pendingCreateWorktreeRequest = nil
+            sheet = .createWorktree(workspace)
         }
-        // Close-source-with-worktrees request — keyed off source.id; the
-        // store parks it when ⌘⇧W / × on a top-level workspace would
-        // strand its worktrees.
-        .onChange(of: store.pendingCloseSourceRequest?.source.id) { _, _ in
-            if let request = store.pendingCloseSourceRequest {
-                sheet = .confirmCloseSource(request)
-            }
+        if let workspace = store.pendingRemovalRequest {
+            store.pendingRemovalRequest = nil
+            sheet = .confirmRemoveWorktree(workspace)
+        }
+        if let request = store.pendingCloseOthersRequest {
+            store.pendingCloseOthersRequest = nil
+            sheet = .confirmCloseOthers(request)
+        }
+        if let request = store.pendingCloseSourceRequest {
+            store.pendingCloseSourceRequest = nil
+            sheet = .confirmCloseSource(request)
         }
     }
 
-    /// Cancel whichever sheet is up, clearing its parked store request —
-    /// the single dismissal path shared by every sheet's cancel button and
-    /// the ⌘W `sheetDismissRequest` signal, so the two can't drift.
     private func dismissCurrentSheet() {
-        switch sheet {
-        case .createSSHWorkspace:
-            store.pendingCreateSSHWorkspaceRequest = false
-        case .createWorktree:
-            store.pendingCreateWorktreeRequest = nil
-        case .confirmRemoveWorktree:
-            store.pendingRemovalRequest = nil
-        case .confirmCloseOthers:
-            store.pendingCloseOthersRequest = nil
-        case .confirmCloseSource:
-            store.pendingCloseSourceRequest = nil
-        case nil:
-            return
-        }
         sheet = nil
     }
 
@@ -495,6 +442,34 @@ struct SidebarView: View {
         }
     }
 
+    /// URLs released on the sidebar. Finder folders open as workspaces. A tab
+    /// (it names itself with a URL too, see `TabDrag`) gets a workspace of
+    /// its own — unless it was released inside the workspace list, where
+    /// just missing a row should do nothing.
+    private func handleDroppedURLs(_ urls: [URL], tabOpensWorkspace: Bool) -> Bool {
+        // The file tree's rows vend public.file-url drags (a folder row
+        // looks exactly like a Finder drag) and the tree renders inside
+        // this very drop zone — reject drops while it's mounted so a
+        // tree drag released over the sidebar bounces back instead of
+        // minting a workspace. Everywhere the workspace LIST shows —
+        // workspaces mode, compact (the tree never mounts there), any
+        // window — Finder folders still land.
+        guard !fileTreeIsMounted else { return false }
+        if let tabId = urls.lazy.compactMap(TabDrag.tabId(from:)).first {
+            defer { store.tabDragEnded() }
+            guard tabOpensWorkspace else { return false }
+            return withAnimation(.easeInOut(duration: 0.18)) {
+                store.handleTabDropOnNewWorkspace(droppedId: tabId)
+            }
+        }
+        let folders = urls.filter(isDirectory)
+        guard !folders.isEmpty else { return false }
+        for folder in folders {
+            store.addWorkspace(workingDirectory: folder)
+        }
+        return true
+    }
+
     private func list(isCompact: Bool, proxy: ScrollViewProxy) -> some View {
         ScrollView(showsIndicators: false) {
             LazyVStack(spacing: 3) {
@@ -518,7 +493,7 @@ struct SidebarView: View {
                             myIndex: index,
                             isCompact: isCompact,
                             draggingId: $draggingWorkspaceId,
-                            onCreateWorktree: canCreate ? { presentCreateWorktree(workspace) } : nil,
+                            onCreateWorktree: canCreate ? { store.requestCreateWorktree(workspace) } : nil,
                             onGoToSource: goToSource
                         )
                     }
@@ -544,6 +519,11 @@ struct SidebarView: View {
             // source list, so don't double that gap with extra top padding.
             .padding(.horizontal, Theme.space2)
             .padding(.bottom, Theme.space2)
+            // The gaps and margins around the rows. Same as the rest of the
+            // sidebar for Finder folders; for a tab, see `handleDroppedURLs`.
+            .dropDestination(for: URL.self) { urls, _ in
+                handleDroppedURLs(urls, tabOpensWorkspace: false)
+            } isTargeted: { dropHover.insideList = $0 }
         }
         // ⌘⇧R parks the active workspace on the store; reveal its row so the
         // row's own rename popover can open. onChange catches a request made
@@ -583,7 +563,7 @@ struct SidebarView: View {
                     toggle: { toggleCollapsed(parent.id) }
                 )
                 : nil,
-            onCreateWorktree: canCreate ? { presentCreateWorktree(parent) } : nil
+            onCreateWorktree: canCreate ? { store.requestCreateWorktree(parent) } : nil
         )
 
         if hasWorktrees && !isCollapsed {
@@ -601,6 +581,7 @@ struct SidebarView: View {
                     onSetTag: { store.setTag($0, for: worktree) },
                     onGoToSource: { store.activateWorkspace(parent) }
                 )
+                .modifier(TabDropTarget(workspace: worktree, store: store))
                 // Source-list hierarchy should be visible without decoding a
                 // badge: worktree children sit one rhythm step inside their
                 // source workspace while keeping the row itself lightweight.
@@ -645,14 +626,6 @@ struct SidebarView: View {
             proxy.scrollTo(workspace.id, anchor: anchor)
         }
     }
-
-    private func presentCreateWorktree(_ workspace: Workspace) {
-        // Single channel: parking on the store triggers the `.onChange`
-        // observer that sets `sheet`. Direct row clicks and command-palette
-        // / AppDelegate routes all go through here, so this stays the one
-        // mechanism that opens the create sheet.
-        store.pendingCreateWorktreeRequest = workspace
-    }
 }
 
 /// Drag source + drop target with a direction-aware edge indicator —
@@ -666,7 +639,8 @@ private struct DraggableWorkspaceRow: View {
     @Binding var draggingId: UUID?
     /// Non-nil only for source workspaces that own at least one worktree.
     /// Worktree rows themselves render via `SidebarWorkspaceRow` directly,
-    /// without this wrapper, so they don't pick up drag/drop handlers.
+    /// without this wrapper: they can't be reordered, and take a dropped tab
+    /// through `TabDropTarget`.
     var disclosure: SidebarWorkspaceRow.WorktreeDisclosure? = nil
     var onCreateWorktree: (() -> Void)? = nil
     var onGoToSource: (() -> Void)? = nil
@@ -681,6 +655,9 @@ private struct DraggableWorkspaceRow: View {
         let dragsDownward = (originIndex ?? Int.max) < myIndex
         let edge: Alignment = dragsDownward ? .bottom : .top
         let isSelfDrag = draggingId == workspace.id
+        // A tab over this row goes INTO the workspace; only another workspace
+        // reorders. Nil when the drag isn't a tab.
+        let takesTab = isTargeted ? store.draggedTabFits(workspace) : nil
 
         SidebarWorkspaceRow(
             workspace: workspace,
@@ -697,21 +674,109 @@ private struct DraggableWorkspaceRow: View {
             onCreateWorktree: onCreateWorktree,
             onGoToSource: onGoToSource
         )
-        .dropIndicator(active: isTargeted && !isSelfDrag, on: edge)
+        .dropIndicator(active: isTargeted && !isSelfDrag && takesTab == nil, on: edge)
+        .overlay { DropZoneOutline(shape: Theme.chromeSelectionShape, isActive: takesTab == true) }
         .onDrag {
+            store.tabDragEnded()
             draggingId = workspace.id
             return NSItemProvider(object: workspace.id.uuidString as NSString)
         }
         .dropDestination(for: String.self) { dropped, _ in
             defer { draggingId = nil }
-            guard let id = dropped.first.flatMap(UUID.init),
-                  let from = store.workspaces.firstIndex(where: { $0.id == id })
-            else { return false }
+            guard let id = dropped.first.flatMap(UUID.init) else { return false }
+            guard let from = store.workspaces.firstIndex(where: { $0.id == id }) else {
+                return store.dropTab(id, onto: workspace)
+            }
             withAnimation(.easeInOut(duration: 0.18)) {
                 store.moveWorkspace(from: from, to: myIndex)
             }
             return true
         } isTargeted: { isTargeted = $0 }
+    }
+}
+
+/// Lets a row that isn't a `DraggableWorkspaceRow` — a worktree under its
+/// source — take a dropped tab too.
+private struct TabDropTarget: ViewModifier {
+    let workspace: Workspace
+    let store: WorkspaceStore
+
+    @State private var isTargeted = false
+
+    func body(content: Content) -> some View {
+        content
+            .overlay {
+                DropZoneOutline(shape: Theme.chromeSelectionShape, isActive: isTargeted && store.draggedTabFits(workspace) == true)
+            }
+            .dropDestination(for: String.self) { dropped, _ in
+                guard let id = dropped.first.flatMap(UUID.init) else { return false }
+                return store.dropTab(id, onto: workspace)
+            } isTargeted: { isTargeted = $0 }
+    }
+}
+
+/// "Releasing here does something": tinted fill + hairline stroke. Always in
+/// the view tree (alpha-driven) so the fade can animate.
+private struct DropZoneOutline: View {
+    let shape: RoundedRectangle
+    let isActive: Bool
+
+    var body: some View {
+        shape
+            .fill(Theme.chromeActive)
+            .overlay { shape.strokeBorder(Theme.chromeForeground.opacity(0.55), lineWidth: 1) }
+            .opacity(isActive ? 1 : 0)
+            .animation(.easeOut(duration: 0.12), value: isActive)
+            .allowsHitTesting(false)
+    }
+}
+
+/// Which of the sidebar's two URL drop zones a drag is over. The zones write
+/// it and only `NewWorkspaceDropOutline` reads it: as `@State` read by
+/// `SidebarView.body`, every crossing would re-run each row closure (see
+/// `ActiveWorkspaceRevealer`).
+@MainActor
+@Observable
+private final class SidebarDropHover {
+    /// Over the sidebar but not the workspace list.
+    var outsideList = false
+    /// Over the list's gaps and margins. Kept apart because a tab released
+    /// there, between rows, opens nothing.
+    var insideList = false
+}
+
+/// The sidebar-wide outline: releasing here opens a workspace.
+private struct NewWorkspaceDropOutline: View {
+    let store: WorkspaceStore
+    let hover: SidebarDropHover
+
+    var body: some View {
+        DropZoneOutline(shape: RoundedRectangle(cornerRadius: 8), isActive: opensWorkspace)
+    }
+
+    private var opensWorkspace: Bool {
+        guard hover.outsideList || hover.insideList else { return false }
+        // A tab says what it is through the store; any other URL drag here
+        // comes from Finder. Read only while something hovers, so a drag
+        // elsewhere in the app re-renders nothing here.
+        guard let tabId = store.tabDragInFlightId else { return true }
+        return hover.outsideList && store.canDropTabOnNewWorkspace(tabId)
+    }
+}
+
+private extension WorkspaceStore {
+    /// Whether the tab being dragged may land on `workspace`'s row; nil when
+    /// no tab is being dragged.
+    func draggedTabFits(_ workspace: Workspace) -> Bool? {
+        tabDragInFlightId.map { canDropTab($0, onto: workspace) }
+    }
+
+    /// A drop on `workspace`'s row that turned out to be a tab.
+    func dropTab(_ id: UUID, onto workspace: Workspace) -> Bool {
+        defer { tabDragEnded() }
+        return withAnimation(.easeInOut(duration: 0.18)) {
+            handleTabDrop(droppedId: id, onto: workspace)
+        }
     }
 }
 
