@@ -98,6 +98,14 @@ struct AgentTemplate: Identifiable, Hashable {
     /// a Claude-/Pi-based custom agent gets the pill too. Off for shells and
     /// agents without a tool feed (the pill simply never appears).
     let reportsToolCalls: Bool
+    /// True when the agent paints its own run state into the OSC title, so the
+    /// tab pill draws nothing for it. omp does: its TUI writes `π <glyph>
+    /// <name>`, where the glyph is a spinner frame while it works, `>` when
+    /// it's your turn and `!` while it waits, and the glyph set is a user
+    /// setting (`tui.titleSpinner`: braille, pulse, dots or line). A second
+    /// mark from kooky would double it, and stripping the glyph out of the
+    /// title means matching every set. `fromCustom` inherits the base's value.
+    let paintsOwnActivity: Bool
     /// Environment the agent launches with — populated only for custom
     /// agents (`parseEnv(CustomAgentData.env)` in `fromCustom`); builtins
     /// are `[:]`. Snapshot-frozen at `fromCustom` like `baseAgentId`. v1
@@ -138,6 +146,7 @@ struct AgentTemplate: Identifiable, Hashable {
         promptLaunchFlag: String? = nil,
         resumeStrategy: ConversationResumeStrategy? = nil,
         reportsToolCalls: Bool = false,
+        paintsOwnActivity: Bool = false,
         extraEnv: [String: String] = [:],
         extraCwd: String? = nil
     ) {
@@ -151,6 +160,7 @@ struct AgentTemplate: Identifiable, Hashable {
         self.promptLaunchFlag = promptLaunchFlag
         self.resumeStrategy = resumeStrategy
         self.reportsToolCalls = reportsToolCalls
+        self.paintsOwnActivity = paintsOwnActivity
         self.extraEnv = extraEnv
         self.extraCwd = extraCwd
     }
@@ -638,7 +648,8 @@ extension AgentTemplate {
         tintHex: "9B4DFF",
         initialCommand: "omp",
         resumeStrategy: .arguments(["--resume"]),
-        reportsToolCalls: true
+        reportsToolCalls: true,
+        paintsOwnActivity: true
     )
 
     /// Reasonix — DeepSeek-native coding agent (`esengine/DeepSeek-Reasonix`,
@@ -865,6 +876,7 @@ extension AgentTemplate {
             promptLaunchFlag: base?.promptLaunchFlag,
             resumeStrategy: base?.resumeStrategy,
             reportsToolCalls: base?.reportsToolCalls ?? false,
+            paintsOwnActivity: base?.paintsOwnActivity ?? false,
             extraEnv: parseEnv(data.env)
         )
     }

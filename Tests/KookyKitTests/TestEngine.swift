@@ -16,6 +16,7 @@ final class TestEngine: TerminalEngine {
     var backgroundColor: NSColor { .black }
     var onPwdChange: ((String) -> Void)?
     var onTitleChange: ((String) -> Void)?
+    var onProgramStatus: ((ProgramStatusReport) -> Void)?
     var onFocus: (() -> Void)?
     var onCommandFinished: ((Int?, TimeInterval) -> Void)?
     var onUserInput: (() -> Void)?

@@ -62,6 +62,11 @@ protocol TerminalEngine: AnyObject {
     /// Drives the tab + workspace name so an `ssh` into a remote host — whose
     /// shell emits its own `user@host:dir` title — shows in kooky's chrome.
     var onTitleChange: ((String) -> Void)? { get set }
+    /// Called when the running program reports what it is doing through
+    /// OSC 7501. libghostty parses the sequence and drops it, so the engine
+    /// reads it off the PTY byte stream and answers the support probe itself.
+    /// Drives the tab's activity mark for programs that report this way.
+    var onProgramStatus: ((ProgramStatusReport) -> Void)? { get set }
     /// Called when this engine's surface becomes the window's first responder
     /// (i.e. the user clicked into it). Lets the workspace mark the matching
     /// leaf as focused so split-aware operations (cwd tracking, ⌘D inheritance)
@@ -179,4 +184,8 @@ protocol TerminalEngine: AnyObject {
 
 extension TerminalEngine {
     func setOnScreen(_ onScreen: Bool) {}
+    var onProgramStatus: ((ProgramStatusReport) -> Void)? {
+        get { nil }
+        set { }
+    }
 }

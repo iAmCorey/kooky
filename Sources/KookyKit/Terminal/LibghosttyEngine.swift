@@ -1,6 +1,33 @@
 import AppKit
 import GhosttyKit
 
+/// Userdata for the PTY tee callback. Deliberately tiny and immutable: the
+/// callback runs on libghostty's IO read thread and must not touch any
+/// main-actor state.
+final class PTYTeeBox: @unchecked Sendable {
+    /// The surface view the tap reports back to. Unowned: the view holds this
+    /// box and clears the tap before releasing it, so the callback never
+    /// outlives the view.
+    unowned let owner: GhosttySurfaceView
+    let status: ProgramStatusBox
+    init(owner: GhosttySurfaceView, status: ProgramStatusBox) {
+        self.owner = owner
+        self.status = status
+    }
+}
+
+/// The OSC 7501 scan of one surface. The tap fires on the PTY read thread,
+/// so the scanner is only ever touched under the lock.
+final class ProgramStatusBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var scanner = ProgramStatusScanner()
+
+    func feed(_ bytes: UnsafeRawBufferPointer) -> ProgramStatusScanner.Feed {
+        lock.lock()
+        defer { lock.unlock() }
+        return scanner.feed(bytes)
+    }
+}
 
 // MARK: - LibghosttyApp
 
@@ -564,6 +591,10 @@ final class LibghosttyEngine: TerminalEngine {
         get { surfaceView.onTitleChange }
         set { surfaceView.onTitleChange = newValue }
     }
+    var onProgramStatus: ((ProgramStatusReport) -> Void)? {
+        get { surfaceView.onProgramStatus }
+        set { surfaceView.onProgramStatus = newValue }
+    }
     var onFocus: (() -> Void)? {
         get { surfaceView.onFocus }
         set { surfaceView.onFocus = newValue }
@@ -725,6 +756,27 @@ final class GhosttySurfaceView: NSView {
     /// prompt-reflow flicker, issue #29 audit). Reset on surface teardown so a
     /// re-created surface always re-syncs.
     private var lastPushedSizePx: (UInt32, UInt32)?
+
+    /// Tap on the raw PTY byte stream. Owned here so the C callback's
+    /// unretained userdata can never dangle past `releaseSurface`.
+    private var ptyTee: PTYTeeBox?
+    /// Reads OSC 7501 out of the byte stream the tap sees. The vendored
+    /// libghostty parses the sequence and drops it, so the support probe
+    /// would otherwise go unanswered and the program paints its status into
+    /// the window title instead.
+    private let programStatus = ProgramStatusBox()
+    var onProgramStatus: ((ProgramStatusReport) -> Void)?
+
+    /// Answers one support probe per `times`. Written as input bytes, not
+    /// through `sendInputBytes`: a reply is not the user starting a command,
+    /// and must not clear the tab's command-failure mark.
+    fileprivate func replyToProgramStatusQuery(times: Int) {
+        guard let surface else { return }
+        let reply = String(repeating: ProgramStatusScanner.queryReply, count: times)
+        reply.withCString { cstr in
+            ghostty_surface_text_input(surface, cstr, UInt(reply.utf8.count))
+        }
+    }
 
     var pendingConfig: TerminalSessionConfig?
     var onPwdChange: ((String) -> Void)?
@@ -890,6 +942,10 @@ final class GhosttySurfaceView: NSView {
 
     func releaseSurface() {
         guard let dying = surface else { return }
+        // Drop the raw-output tap before the surface (and its userdata box) go
+        // away — the IO thread must never reach a freed box.
+        ghostty_surface_set_pty_tee_cb(dying, nil, nil)
+        ptyTee = nil
         // Despite the C API's `foreground_pid` name, libghostty returns the
         // PTY's `tcgetpgrp` value. An interactive shell puts its foreground
         // agent job in this separate process group, outside the shell group
@@ -1147,6 +1203,7 @@ final class GhosttySurfaceView: NSView {
         }
         surface = new
         pendingConfig = nil
+        installPTYTee(new)
         // A fresh surface's conditional state defaults to LIGHT — seed it with
         // kooky's active theme so the 996 query / mode 2031 / conditional
         // themes are right from the first prompt, and register for the
@@ -2146,6 +2203,30 @@ final class GhosttySurfaceView: NSView {
         if mods.rawValue & GHOSTTY_MODS_ALT.rawValue   != 0 { flags.insert(.option) }
         if mods.rawValue & GHOSTTY_MODS_SUPER.rawValue != 0 { flags.insert(.command) }
         return flags
+    }
+
+    /// Installs the raw-output tap. The C callback receives an unretained box;
+    /// `releaseSurface` clears the callback before letting the box go.
+    ///
+    /// OSC 7501 rides this stream because libghostty drops it. The callback
+    /// runs on the PTY read thread, before the VT parser, so it copies what
+    /// it needs and hops to main to answer or report.
+    private func installPTYTee(_ surface: ghostty_surface_t) {
+        let box = PTYTeeBox(owner: self, status: programStatus)
+        ptyTee = box
+        ghostty_surface_set_pty_tee_cb(surface, { userdata, bytes, len in
+            guard let userdata, let bytes, len > 0 else { return }
+            let box = Unmanaged<PTYTeeBox>.fromOpaque(userdata).takeUnretainedValue()
+            let raw = UnsafeRawBufferPointer(start: bytes, count: Int(len))
+            let feed = box.status.feed(raw)
+            guard feed.queries > 0 || !feed.reports.isEmpty else { return }
+            let reports = feed.reports
+            let queries = feed.queries
+            dispatchToView(Unmanaged.passUnretained(box.owner).toOpaque()) { view in
+                if queries > 0 { view.replyToProgramStatusQuery(times: queries) }
+                for report in reports { view.onProgramStatus?(report) }
+            }
+        }, Unmanaged.passUnretained(box).toOpaque())
     }
 
     private func propagateSizeToSurface(force: Bool = false) {
