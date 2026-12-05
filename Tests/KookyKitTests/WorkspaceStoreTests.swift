@@ -723,6 +723,46 @@ final class WorkspaceStoreTests: XCTestCase {
         XCTAssertEqual(ws.distinctAgents.map(\.id), [AgentTemplate.codex.id])
     }
 
+    func testCodexTitleDrivesTheTabsActivityAndDropsTheMarker() async throws {
+        // Codex has no turn-start hook. Its OSC title carries the turn: a
+        // spinner frame while it works, the action-required text while it
+        // waits, and neither once it is idle. The frame must not survive into
+        // the tab name, which draws its own dot. Each report waits out the
+        // title throttle, which coalesces a burst to its last value.
+        let store = makeStore()
+        let ws = store.addWorkspace(workingDirectory: projectA)
+        // Background: a question on the tab already open answers itself, so
+        // the action-required title is only visible on a tab not being looked at.
+        let session = store.addTab(in: ws, template: .codex, activate: false)
+
+        engine(session).emitTitle("⠋ rebase upstream | kooky")
+        XCTAssertEqual(session.activityState, .running)
+        XCTAssertEqual(session.title, "rebase upstream | kooky")
+
+        try await Task.sleep(for: Session.terminalTitleThrottle * 2)
+        engine(session).emitTitle("[ ! ] Action Required | kooky")
+        XCTAssertEqual(session.activityState, .attention)
+        XCTAssertEqual(session.title, "kooky")
+
+        try await Task.sleep(for: Session.terminalTitleThrottle * 2)
+        engine(session).emitTitle("rebase upstream | kooky")
+        XCTAssertEqual(session.activityState, .idle, "a title with no marker is a finished turn")
+        XCTAssertEqual(session.title, "rebase upstream | kooky")
+    }
+
+    func testCodexTitleMarkerIsLiteralForAnyOtherAgent() {
+        // The spinner frame and the action-required text are codex's own
+        // convention. Another agent's title that happens to start the same way
+        // is still its title.
+        let store = makeStore()
+        let ws = store.addWorkspace(workingDirectory: projectA)
+        let session = store.addTab(in: ws, template: .claudeCode)
+
+        engine(session).emitTitle("⠋ rebase upstream | kooky")
+        XCTAssertEqual(session.activityState, .idle)
+        XCTAssertEqual(session.title, "⠋ rebase upstream | kooky")
+    }
+
     func testUnknownAgentStatusMarkerIsIgnoredInsteadOfBecomingTitle() {
         let store = makeStore()
         let ws = store.addWorkspace(workingDirectory: projectA)
@@ -2328,6 +2368,68 @@ final class WorkspaceStoreTests: XCTestCase {
         XCTAssertEqual(ws.zoomedPaneId, paneA.id, "switching tabs in the zoomed pane keeps zoom")
         store.activateTab(secondTab, in: ws)
         XCTAssertEqual(ws.zoomedPaneId, paneA.id)
+    }
+
+    func testProgramStatusDrivesTheTabsActivity() {
+        // OSC 7501 is how a program reports what it is doing when it has no
+        // hook. The root record moves the tab; a nested one does not, because
+        // it describes one task inside a program that is still running.
+        let store = makeStore()
+        let ws = store.addWorkspace(workingDirectory: projectA)
+        // Background, so the blocked report raises a `?` instead of answering
+        // itself on the tab already open.
+        let tab = store.addTab(in: ws, pane: firstPane(ws), activate: false)
+        let engine = tab.engine as! TestEngine
+
+        engine.onProgramStatus?(ProgramStatusReport(state: .working, id: nil))
+        XCTAssertEqual(tab.activityState, .running)
+
+        engine.onProgramStatus?(ProgramStatusReport(state: .idle, id: "sync"))
+        XCTAssertEqual(tab.activityState, .running, "a nested record leaves the tab alone")
+
+        engine.onProgramStatus?(ProgramStatusReport(state: .blocked, id: nil))
+        XCTAssertEqual(tab.activityState, .attention)
+
+        engine.onProgramStatus?(ProgramStatusReport(state: .idle, id: nil))
+        XCTAssertEqual(tab.activityState, .idle)
+    }
+    func testTurnEndingOnTheOpenTabRaisesNoQuestion() {
+        // The `?` pulls the user over to a tab. A turn that ends in the tab
+        // they are already looking at has nobody to pull, so it settles to
+        // idle instead of marking the tab they can already see.
+        let store = makeStore()
+        let ws = store.addWorkspace(workingDirectory: projectA)
+        let open = store.addTab(in: ws, template: .claudeCode)
+        store.applyHookEvent(agent: .claudeCode, event: .running, sessionId: open.id)
+        store.applyHookEvent(agent: .claudeCode, event: .attention, sessionId: open.id)
+        XCTAssertEqual(open.activityState, .idle, "a turn ending on the open tab raises no `?`")
+
+        // A turn ending somewhere else still marks that tab: the user is not
+        // looking at it, and the mark is what says so.
+        let background = store.addTab(in: ws, template: .claudeCode, activate: false)
+        store.applyHookEvent(agent: .claudeCode, event: .running, sessionId: background.id)
+        store.applyHookEvent(agent: .claudeCode, event: .attention, sessionId: background.id)
+        XCTAssertEqual(background.activityState, .attention)
+    }
+
+    func testActivateTabAcknowledgesAttention() {
+        // The pill's `?` pulls the user over to a tab; looking at it is the
+        // acknowledgement. The agent's next event sets the state anyway, but
+        // an agent that asked while its tab was already open would leave the
+        // mark up forever without this.
+        let store = makeStore()
+        let ws = store.addWorkspace(workingDirectory: projectA)
+        let pane = firstPane(ws)
+        let tab = store.addTab(in: ws, pane: pane)
+        tab.activityState = .attention
+        store.activateTab(tab, in: ws)
+        XCTAssertEqual(tab.activityState, .idle, "activating a tab reads its attention mark")
+
+        // A running turn is not an attention mark: switching in and out of a
+        // working tab must not stop its dot.
+        tab.activityState = .running
+        store.activateTab(tab, in: ws)
+        XCTAssertEqual(tab.activityState, .running)
     }
 
     // Zoom's SIGWINCH suspension moved out of `toggleZoom` into the AppKit

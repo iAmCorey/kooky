@@ -869,7 +869,7 @@ enum KookyShellIntegration {
         guard var hooks = object["hooks"] as? [String: Any] ?? (object["hooks"] == nil ? [:] : nil)
         else { return nil }
         let events: [(String, HookEvent)] = [
-            ("sessionStart", .running),
+            ("sessionStart", .started),
             ("beforeSubmitPrompt", .running),
             ("stop", .attention),
             ("sessionEnd", .ended),
@@ -912,7 +912,7 @@ enum KookyShellIntegration {
         // "" and "*" both mean every tool, written explicitly so a later edit
         // can't read an absent key as "no tools".
         let events: [(name: String, state: HookEvent?)] = [
-            ("SessionStart", .running),
+            ("SessionStart", .started),
             ("UserPromptSubmit", .running),
             ("Stop", .attention),
             // Stop's failure twin — a turn that ended badly still hands
@@ -957,7 +957,7 @@ enum KookyShellIntegration {
         guard var hooks = object["hooks"] as? [String: Any] ?? (object["hooks"] == nil ? [:] : nil)
         else { return nil }
         let events: [(String, HookEvent)] = [
-            ("SessionStart", .running),
+            ("SessionStart", .started),
             ("UserPromptSubmit", .running),
             ("Stop", .attention),
             ("Notification", .attention),
@@ -1089,7 +1089,7 @@ enum KookyShellIntegration {
         }
 
         let events: [(String, HookEvent)] = [
-            ("SessionStart", .running),
+            ("SessionStart", .started),
             ("UserPromptSubmit", .running),
             ("Stop", .attention),
             ("SessionEnd", .ended),
@@ -1233,7 +1233,7 @@ enum KookyShellIntegration {
       // new / resume / fork (every time the session file changes); turns
       // don't move the file, so per-turn reporting would just respawn for the
       // same id.
-      pi.on("session_start", async (event, ctx) => { await reportSession(ctx); await ping("running") })
+      pi.on("session_start", async (event, ctx) => { await reportSession(ctx); await ping("started") })
       pi.on("turn_start", async () => { await ping("running") })
       pi.on("turn_end", async () => { await ping("attention") })
       pi.on("session_shutdown", async () => { await ping("ended") })
@@ -1266,7 +1266,9 @@ enum KookyShellIntegration {
 
     /// Wired via `claude --settings <path>`. SessionStart promotes manually-typed
     /// `claude` immediately; without it the tab icon waits for the user's first
-    /// prompt. PreToolUse / PostToolUse / PostToolUseFailure subscribe Claude's
+    /// prompt. It maps to `started`, not `running`: the event fires when the
+    /// session opens, before any turn, and `running` would light the spinner
+    /// on a tab the user has not sent a message to yet. PreToolUse / PostToolUse / PostToolUseFailure subscribe Claude's
     /// tool-call lifecycle so the activity strip can render pills — they pass
     /// their raw event name as `argv[2]` (not a `HookEvent` rawValue) because
     /// `main.swift` reads stdin for those events and routes through
@@ -1279,7 +1281,7 @@ enum KookyShellIntegration {
             slug: "claude",
             hookCmd: hookCmd,
             events: [
-                "SessionStart":      .running,
+                "SessionStart":      .started,
                 "UserPromptSubmit":  .running,
                 "Stop":              .attention,
                 "Notification":      .attention,
@@ -1340,10 +1342,11 @@ enum KookyShellIntegration {
     /// instead of UserPromptSubmit / Stop). Hook scripts must not write to
     /// stdout — `KookyHook` only writes to its socket so this is safe.
     /// SessionStart promotes manually-typed `gemini` to `.gemini` immediately,
-    /// same pattern as Claude.
+    /// same pattern as Claude, and likewise maps to `started` so the spinner
+    /// waits for the first turn.
     static func geminiDefaultsObject(hookCmd: String) -> [String: Any] {
         hooksObject(slug: "gemini", hookCmd: hookCmd, events: [
-            "SessionStart": .running,
+            "SessionStart": .started,
             "BeforeAgent":  .running,
             "AfterAgent":   .attention,
             "Notification": .attention,
@@ -1355,13 +1358,14 @@ enum KookyShellIntegration {
     /// it doesn't fit `hooksObject`: top-level `version: 1`, camelCase event
     /// names, no inner `{"hooks": [...]}` wrapper, and the command goes in
     /// a `bash` field (not `command`). Event mapping mirrors Claude's
-    /// (sessionStart / userPromptSubmitted → running; agentStop / notification
-    /// → attention; sessionEnd → ended). The `_kookyManaged` sentinel is the
+    /// (sessionStart → started, so the icon lands before the first prompt
+    /// without lighting the spinner; userPromptSubmitted → running; agentStop /
+    /// notification → attention; sessionEnd → ended). The `_kookyManaged` sentinel is the
     /// JSON-friendly equivalent of the text marker — `writeManagedJSON` reads
     /// it back to decide whether the file is ours to overwrite.
     static func copilotHooksObject(hookCmd: String) -> [String: Any] {
         let events: [(String, HookEvent)] = [
-            ("sessionStart",        .running),
+            ("sessionStart",        .started),
             ("userPromptSubmitted", .running),
             ("agentStop",           .attention),
             ("notification",        .attention),
@@ -1634,14 +1638,15 @@ enum KookyShellIntegration {
     \(agentEntryGuards)
 
     if [[ -n "$KOOKY_SURFACE_ID" || -n "$KOOKY_AGENT_MARKERS" ]]; then
-        # Codex doesn't expose SessionStart / SessionEnd lifecycle hooks
-        # we can override per-invocation. Bracket the run from the wrapper:
-        # send `running` before codex starts (immediate icon promotion),
-        # then `ended` after exit (revert to terminal). Mid-run state
-        # transitions still come from Codex's `notify` config below.
-        \(agentMarkerCommand(slug: "codex", event: .running))
+        # Codex exposes no lifecycle hook kooky can override per-invocation,
+        # so the wrapper brackets the run: `started` before codex launches
+        # promotes the icon without spinning the dot — the session is idle
+        # until the first prompt — and `ended` after exit reverts to terminal.
+        # The dot lights from the `UserPromptSubmit` hook, and `notify` below
+        # still reports the turn ending.
+        \(agentMarkerCommand(slug: "codex", event: .started))
         if [[ -n "$KOOKY_SURFACE_ID" && -n "$KOOKY_HOOK_BIN" ]]; then
-            "$KOOKY_HOOK_BIN" codex running 2>/dev/null
+            "$KOOKY_HOOK_BIN" codex started 2>/dev/null
             "$real" -c "notify=[\\"$KOOKY_HOOK_BIN\\",\\"codex\\",\\"attention\\"]" "$@"
         else
             "$real" "$@"
@@ -2009,9 +2014,15 @@ enum KookyShellIntegration {
         \(agentEntryGuards)
 
         if [[ -n "$KOOKY_SURFACE_ID" || -n "$KOOKY_AGENT_MARKERS" ]]; then
-            \(agentMarkerCommand(slug: slug, event: .running))
+            # `started`, not `running`: the bracket fires before the program
+            # has a turn, and `running` would spin the tab's dot on a session
+            # that is sitting at its prompt. The icon still promotes
+            # immediately. The per-turn event (`turn_start`, `UserPromptSubmit`,
+            # …) is what lights the dot, and an agent without one stays idle
+            # until it reports.
+            \(agentMarkerCommand(slug: slug, event: .started))
             if [[ -n "$KOOKY_SURFACE_ID" && -n "$KOOKY_HOOK_BIN" ]]; then
-                "$KOOKY_HOOK_BIN" \(slug) running 2>/dev/null
+                "$KOOKY_HOOK_BIN" \(slug) started 2>/dev/null
             fi
             "$real" "$@"
             status=$?

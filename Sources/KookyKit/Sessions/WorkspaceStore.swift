@@ -1725,6 +1725,14 @@ final class WorkspaceStore {
         // Switching to a tab counts as reading any notification that pointed at
         // it — clears the inbox entry + the bell dot without an explicit click.
         NotificationInbox.shared.markRead(forSession: session.id)
+        // Same rule for the pill's `?`: it exists to pull the user over to
+        // look at what an agent stopped for, and looking at it is the
+        // acknowledgement. The tab's own mark is cleared here; an agent whose
+        // status lives somewhere else has to clear that too, or its next
+        // report puts the `?` straight back.
+        if session.activityState == .attention {
+            session.activityState = .idle
+        }
         // `spawnsInBackground` is deliberately NOT cleared here (or anywhere):
         // activation is a model write, the offscreen mount is a NEXT-FRAME
         // view effect — an activate-then-switch-away landing inside one
@@ -1975,9 +1983,8 @@ final class WorkspaceStore {
         // SessionStart → UserPromptSubmit on Claude (and BeforeAgent on Gemini)
         // re-fires `.running` per turn; the @Observable setter notifies every
         // sidebar/tab observer even on same-value assignment, so guard.
-        if session.activityState != event.activityState {
-            session.activityState = event.activityState
-            if event.activityState == .attention { onSessionAlert(session.id, .attention) }
+        if let state = event.activityState {
+            setActivity(state, session: session)
         }
         if session.agent.id != agentBefore { scheduleSave() }
         // A non-`ended` event means the agent just (re)started — for Codex,
@@ -2402,6 +2409,10 @@ final class WorkspaceStore {
                 self?.scheduleSave()
             }
         }
+        engine.onProgramStatus = { [weak self, weak session] report in
+            guard let self, let session else { return }
+            self.applyProgramStatus(report, session: session)
+        }
         engine.onTitleChange = { [weak self, weak session] title in
             guard let session else { return }
             if session.consumeShellControlTitle(title) { return }
@@ -2449,8 +2460,18 @@ final class WorkspaceStore {
             // from OSC 7, and the wrapper re-emits the cwd each prompt — both
             // are things `Session.title` already renders. Keep only what the
             // cwd can't say (`ssh`'s `user@host:dir`, a TUI's filename).
-            let next = normalizedTitle(title).flatMap {
+            let reported = normalizedTitle(title).flatMap {
                 ($0.hasPrefix("/") || $0.hasPrefix("~")) ? nil : $0
+            }
+            // Codex has no turn-start hook, so its turn state rides the OSC
+            // title: a leading spinner frame while it works, `[ ! ] Action
+            // Required` while it waits. Read it off and drop it — the tab
+            // draws its own dot, and the frame would otherwise sit in the name.
+            let next = reported.flatMap { title -> String? in
+                guard session.agent.rosterId == AgentTemplate.codex.id else { return title }
+                let parsed = CodexTitleActivity.parse(title)
+                self?.applyCodexTitleActivity(parsed.state, session: session)
+                return parsed.title.isEmpty ? nil : parsed.title
             }
             session.applyTerminalTitle(next)
         }
@@ -2555,6 +2576,38 @@ final class WorkspaceStore {
         }
     }
 
+    /// Codex's turn state, read off its OSC title. Same write as a hook event.
+    /// Idle lands here too, because codex drops the marker when the turn ends
+    /// and nothing else would clear the dot it raised.
+    private func applyCodexTitleActivity(_ state: SessionActivityState, session: Session) {
+        setActivity(state, session: session)
+    }
+
+    /// OSC 7501, read off the PTY byte stream. Only the root record moves the
+    /// tab: a nested one describes a single task inside a program that is
+    /// still running.
+    private func applyProgramStatus(_ report: ProgramStatusReport, session: Session) {
+        guard let state = report.activityState else { return }
+        setActivity(state, session: session)
+    }
+
+    /// The one place a reported turn state lands on a tab. A question exists to
+    /// pull the user over to a tab they are not looking at, so one that arrives
+    /// for the tab already open answers itself: it lands as idle and raises no
+    /// alert. A turn that ends in the background still marks the tab, and
+    /// opening it clears the mark.
+    private func setActivity(_ state: SessionActivityState, session: Session) {
+        let resolved: SessionActivityState =
+            state == .attention && isActive(session) ? .idle : state
+        guard session.activityState != resolved else { return }
+        session.activityState = resolved
+        if resolved == .attention { onSessionAlert(session.id, .attention) }
+    }
+
+    func isActive(_ session: Session) -> Bool {
+        location(ofSessionId: session.id)?.workspace.activeSession?.id == session.id
+    }
+
     private func applyAgentStatusMarker(agent: AgentTemplate, event: HookEvent, session: Session) {
         let agentBefore = session.agent.id
         if event == .ended {
@@ -2571,9 +2624,8 @@ final class WorkspaceStore {
             session.transientAgent = agent
         }
 
-        if session.activityState != event.activityState {
-            session.activityState = event.activityState
-            if event.activityState == .attention { onSessionAlert(session.id, .attention) }
+        if let state = event.activityState {
+            setActivity(state, session: session)
         }
         if session.agent.id != agentBefore { scheduleSave() }
     }

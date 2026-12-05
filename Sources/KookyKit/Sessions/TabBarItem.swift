@@ -22,6 +22,9 @@ struct TabBarItem: View {
         HStack(spacing: 7) {
             commandStatusDot
             AgentIconView(asset: tab.displayAgent.iconAsset, fallbackSymbol: tab.displayAgent.symbol, size: 15)
+            if ActivityIndicator.showsMark(state: tab.activityState, agentPaintsOwnActivity: tab.displayAgent.paintsOwnActivity) {
+                ActivityIndicator(state: tab.activityState)
+            }
             Text(tab.title)
                 .font(Theme.display(12, weight: isActive ? .medium : .regular))
                 .lineLimit(1)

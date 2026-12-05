@@ -20,12 +20,21 @@ import KookyHookKit
 /// case names; the enum lets `WorkspaceStore` switch exhaustively.
 enum HookEvent: String {
     case running, attention, idle, ended
+    /// A session opened, before any turn. Promotes the tab's icon the moment
+    /// the agent starts — `SessionStart` fires then, not on the first prompt —
+    /// but it is not a turn, so it must not light the spinner. The first
+    /// per-turn event (`UserPromptSubmit`, `BeforeAgent`, …) does that.
+    case started
 
-    var activityState: SessionActivityState {
+    /// The activity mark this event writes, or nil when it writes none.
+    /// `started` is the nil case: the icon promotion above it is the whole
+    /// effect, and reporting `.idle` would wipe a spinner a turn already lit.
+    var activityState: SessionActivityState? {
         switch self {
         case .running: return .running
         case .attention: return .attention
         case .idle, .ended: return .idle
+        case .started: return nil
         }
     }
 }
