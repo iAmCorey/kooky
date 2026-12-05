@@ -1174,8 +1174,11 @@ enum KookyShellIntegration {
     /// Pi-family extension (TypeScript, auto-loaded from
     /// `<agent home>/agent/extensions/`). Subscribes to the agent's lifecycle
     /// events and pings KookyHook so the sidebar dot tracks per-session
-    /// activity — running while a turn executes, attention when the turn ends
-    /// and the agent waits on the user. Mirrors the OpenCode plugin: gated on
+    /// activity — running while a turn executes, attention when the run
+    /// settles. The extension's `agent_end` carries no `willContinue` and a
+    /// continuing run emits the next `turn_start` right after it, so
+    /// attention waits for an `agent_end` that nothing follows. Mirrors the
+    /// OpenCode plugin: gated on
     /// `KOOKY_SURFACE_ID`, reads `KOOKY_HOOK_BIN` from the env kooky injects,
     /// and carries the managed marker so a user edit isn't clobbered.
     ///
@@ -1233,12 +1236,25 @@ enum KookyShellIntegration {
       // new / resume / fork (every time the session file changes); turns
       // don't move the file, so per-turn reporting would just respawn for the
       // same id.
-      pi.on("session_start", async (event, ctx) => { await reportSession(ctx); await ping("running") })
-      pi.on("turn_start", async () => { await ping("running") })
-      pi.on("turn_end", async () => { await ping("attention") })
-      pi.on("session_shutdown", async () => { await ping("ended") })
+      // turn_end fires after every model step and carries no willContinue, so
+      // it says nothing about whether the run is over. agent_end is no better
+      // on its own: the extension sees it without willContinue, and a run that
+      // continues emits it and then the next turn_start. So agent_end waits;
+      // only one that nothing follows is the agent actually waiting on you.
+      let pending = { id: 0 }
+      function settle() { pending.id++; }
 
-      // A pending approval blocks MID-turn, so turn_end never fires and the
+      pi.on("session_start", async (event, ctx) => { await reportSession(ctx); await ping("running") })
+      pi.on("turn_start", async () => { settle(); await ping("running") })
+      pi.on("agent_end", async () => {
+        const mine = ++pending.id
+        await new Promise((resolve) => setTimeout(resolve, 300))
+        if (mine !== pending.id) return
+        await ping("attention")
+      })
+      pi.on("session_shutdown", async () => { settle(); await ping("ended") })
+
+      // A pending approval blocks MID-turn, so agent_end never fires and the
       // tab would sit on "running" while the agent waits on you. Resolving
       // hands control back, hence straight back to running.
       // Only omp emits these; upstream Pi's `on()` files handlers in a map

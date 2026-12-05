@@ -565,10 +565,27 @@ final class ShellIntegrationTests: XCTestCase {
         let body = KookyShellIntegration.piStyleExtensionScript(slug: "pi")
 
         // Subscribes to pi's session / turn lifecycle and maps each to a
-        // KookyHook state — running while a turn runs, attention when it ends.
+        // KookyHook state — running while a turn runs, attention only when
+        // the whole run settles. turn_end fires after every model step and
+        // carries no willContinue. The agent_end an extension sees carries
+        // none either, and a continuing run emits it followed by the next
+        // turn_start, so attention waits for one that nothing follows.
         XCTAssertTrue(body.contains("session_start"))
         XCTAssertTrue(body.contains("turn_start"))
-        XCTAssertTrue(body.contains("turn_end"))
+        XCTAssertTrue(body.contains("agent_end"))
+        XCTAssertFalse(
+            body.contains(#"pi.on("turn_end""#),
+            "turn_end fires per model step and would notify on every tool round"
+        )
+        XCTAssertTrue(body.contains("function settle()"), "a following turn must cancel the pending attention")
+        XCTAssertTrue(
+            body.contains("if (mine !== pending.id) return"),
+            "attention must only fire when nothing follows the agent_end"
+        )
+        XCTAssertFalse(
+            body.contains("event.willContinue"),
+            "the agent_end an extension receives has no willContinue"
+        )
         XCTAssertTrue(body.contains("session_shutdown"))
         XCTAssertTrue(body.contains(#"ping("running")"#))
         XCTAssertTrue(body.contains(#"ping("attention")"#))
@@ -634,7 +651,7 @@ final class ShellIntegrationTests: XCTestCase {
     }
 
     func testPiStyleExtensionReportsPendingToolApprovalAsAttention() {
-        // A tool waiting on approval blocks MID-turn, so `turn_end` never
+        // A tool waiting on approval blocks MID-turn, so `agent_end` never
         // fires — without its own subscription the tab stays on "running"
         // while the agent is in fact waiting on the user, costing the sidebar
         // dot and the notification. Resolving hands control back to the agent,
