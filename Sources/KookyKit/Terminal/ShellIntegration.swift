@@ -1174,20 +1174,20 @@ enum KookyShellIntegration {
     /// Pi-family extension (TypeScript, auto-loaded from
     /// `<agent home>/agent/extensions/`). Subscribes to the agent's lifecycle
     /// events and pings KookyHook so the sidebar dot tracks per-session
-    /// activity — running while a turn executes, attention when the turn ends
-    /// and the agent waits on the user. Mirrors the OpenCode plugin: gated on
+    /// activity — running while a turn executes, attention when the whole run
+    /// is over and the agent waits on the user. Mirrors the OpenCode plugin: gated on
     /// `KOOKY_SURFACE_ID`, reads `KOOKY_HOOK_BIN` from the env kooky injects,
     /// and carries the managed marker so a user edit isn't clobbered.
     ///
     /// Shared verbatim by Pi and Oh My Pi — omp is a fork of pi, so the
-    /// extension API (`pi.on` / `pi.exec` / `ctx.sessionManager`) and every
-    /// event name below are identical across the two. Only `slug` differs; it
-    /// is the agent id KookyHook attributes the ping to.
+    /// extension API (`pi.on` / `pi.exec` / `ctx.sessionManager`) is the same
+    /// in both. Only `slug` differs: it is the agent id KookyHook attributes
+    /// the ping to, and it decides which event ends a run (see the script).
     static func piStyleExtensionScript(slug: String) -> String {
         """
     // \(managedFileMarker) — pings KookyHook on \(slug)'s session / turn / tool
     // events so the sidebar agent dot tracks per-session activity (running
-    // while a turn runs, attention when it ends and waits on you), the pane
+    // while a turn runs, attention when the run is over and waits on you), the pane
     // status bar shows the tool \(slug) is running right now (its
     // tool_execution_* events), and the session id is reported so kooky can
     // resume the conversation after a restart. Safe to delete; it is
@@ -1234,11 +1234,29 @@ enum KookyShellIntegration {
       // don't move the file, so per-turn reporting would just respawn for the
       // same id.
       pi.on("session_start", async (event, ctx) => { await reportSession(ctx); await ping("running") })
-      pi.on("turn_start", async () => { await ping("running") })
-      pi.on("turn_end", async () => { await ping("attention") })
-      pi.on("session_shutdown", async () => { await ping("ended") })
+      pi.on("turn_start", async () => { clearTimeout(pending); await ping("running") })
+      pi.on("session_shutdown", async () => { clearTimeout(pending); await ping("ended") })
 
-      // A pending approval blocks MID-turn, so turn_end never fires and the
+      // A turn is one model step, so turn_end can't tell when the run is over.
+      // Pi 0.80.4+ says so with agent_settled; registerEntryRenderer arrived in
+      // the same release, and `on()` accepts unknown events, so detect by that.
+      // Elsewhere agent_end is the signal. omp flags one that a retry or other
+      // automatic turn will follow; older versions don't, so wait briefly for
+      // the next turn_start. The handler must not await that wait: Pi awaits
+      // handlers, which would hold back the very turn_start that cancels it.
+      let pending
+      if ("\(slug)" === "pi" && typeof pi.registerEntryRenderer === "function") {
+        pi.on("agent_settled", async () => { await ping("attention") })
+      } else {
+        pi.on("agent_end", (event) => {
+          if (event?.willContinue) return
+          clearTimeout(pending)
+          pending = setTimeout(() => ping("attention"), 300)
+          pending.unref?.()
+        })
+      }
+
+      // A pending approval blocks MID-turn, so the run never ends and the
       // tab would sit on "running" while the agent waits on you. Resolving
       // hands control back, hence straight back to running.
       // Only omp emits these; upstream Pi's `on()` files handlers in a map

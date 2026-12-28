@@ -1,4 +1,5 @@
 import AppKit
+import JavaScriptCore
 import XCTest
 @testable import KookyKit
 
@@ -565,10 +566,11 @@ final class ShellIntegrationTests: XCTestCase {
         let body = KookyShellIntegration.piStyleExtensionScript(slug: "pi")
 
         // Subscribes to pi's session / turn lifecycle and maps each to a
-        // KookyHook state — running while a turn runs, attention when it ends.
+        // KookyHook state — running while a turn runs, attention when the run
+        // is over (which event says so: testPiStyleExtensionPingsAttentionOnlyWhenTheRunIsOver).
         XCTAssertTrue(body.contains("session_start"))
         XCTAssertTrue(body.contains("turn_start"))
-        XCTAssertTrue(body.contains("turn_end"))
+        XCTAssertFalse(body.contains(#"pi.on("turn_end""#), "turn_end fires after every model step")
         XCTAssertTrue(body.contains("session_shutdown"))
         XCTAssertTrue(body.contains(#"ping("running")"#))
         XCTAssertTrue(body.contains(#"ping("attention")"#))
@@ -633,9 +635,114 @@ final class ShellIntegrationTests: XCTestCase {
         XCTAssertTrue(body.contains("export default function (pi)"), "extension factory arg is API, not slug")
     }
 
+    /// Runs the generated script against a fake `pi` and a manual clock.
+    /// Steps are event names, `[name, payload]` pairs, or milliseconds to wait.
+    func testPiStyleExtensionPingsAttentionOnlyWhenTheRunIsOver() throws {
+        let retrying = #"["agent_end", { willContinue: true }]"#
+
+        // Each model step ends a turn; only the end of the run may notify.
+        for (slug, over) in [("omp", #""agent_end""#), ("pi", #""agent_end", "agent_settled""#)] {
+            XCTAssertEqual(
+                try playPiExtension(slug, settles: slug == "pi", #"["turn_start", "turn_end", 1000, "turn_start", "turn_end", \#(over), 1000]"#),
+                ["running", "running", "attention"], slug
+            )
+        }
+
+        // omp: a flagged agent_end never notifies, however long the backoff,
+        // and even when it lands after the turn it announced.
+        XCTAssertEqual(
+            try playPiExtension("omp", #"["turn_start", \#(retrying), 5000, "turn_start", "agent_end", 1000]"#),
+            ["running", "running", "attention"]
+        )
+        XCTAssertEqual(
+            try playPiExtension("omp", #"["turn_start", "turn_start", \#(retrying), 5000]"#),
+            ["running", "running"]
+        )
+        // omp has no agent_settled: gaining Pi's API must not switch it over.
+        XCTAssertEqual(
+            try playPiExtension("omp", settles: true, #"["turn_start", "agent_end", 1000]"#),
+            ["running", "attention"]
+        )
+
+        // Pi 0.80.4+: agent_settled alone notifies, from the first run on.
+        XCTAssertEqual(
+            try playPiExtension("pi", settles: true, #"["turn_start", "agent_end", 5000, "turn_start", "agent_end", 5000, "agent_settled"]"#),
+            ["running", "running", "attention"]
+        )
+
+        // No flag, no agent_settled: the next turn cancels the pending ping,
+        // which only works if the handler doesn't make Pi wait for it.
+        for slug in ["pi", "omp"] {
+            XCTAssertEqual(
+                try playPiExtension(slug, #"["turn_start", "agent_end", 100, "turn_start", "agent_end", 1000]"#),
+                ["running", "running", "attention"], slug
+            )
+            XCTAssertEqual(
+                try playPiExtension(slug, #"["turn_start", "agent_end", "session_shutdown", 1000]"#),
+                ["running", "ended"], slug
+            )
+        }
+
+        XCTAssertEqual(
+            try playPiExtension("omp", #"["turn_start", "tool_approval_requested", "tool_approval_resolved"]"#),
+            ["running", "attention", "running"]
+        )
+    }
+
+    /// Plays `steps` and returns the states pinged to KookyHook, in order.
+    /// Like the real runners, each handler is awaited before the next event.
+    private func playPiExtension(_ slug: String, settles: Bool = false, _ steps: String) throws -> [String] {
+        let context = try XCTUnwrap(JSContext())
+        var exception: String?
+        context.exceptionHandler = { exception = $1?.toString() }
+        context.evaluateScript("""
+        const process = { env: { KOOKY_SURFACE_ID: "surface", KOOKY_HOOK_BIN: "hook" } }
+        const pings = [], handlers = {}, timers = new Set()
+        let now = 0, result = null
+        const setTimeout = (run, ms) => {
+          const timer = { run, at: now + ms, held: true, unref() { this.held = false } }
+          timers.add(timer)
+          return timer
+        }
+        const clearTimeout = (timer) => { timers.delete(timer) }
+        const drain = async () => { for (let i = 0; i < 50; i++) await null }
+        const wait = async (ms) => {
+          for (const end = now + ms; now < end; now += 10) {
+            for (const timer of [...timers]) if (timer.at <= now) { timers.delete(timer); timer.run() }
+            await drain()
+          }
+        }
+        const pi = {
+          on: (name, handler) => { (handlers[name] ??= []).push(handler) },
+          exec: async (bin, args) => { pings.push(args[1]) },
+          \(settles ? "registerEntryRenderer() {}," : "")
+        }
+        const play = async (steps) => {
+          for (const step of steps) {
+            if (typeof step === "number") { await wait(step); continue }
+            const [name, event = {}] = [step].flat()
+            for (const handler of handlers[name] ?? []) {
+              let done = false
+              Promise.resolve(handler(event, {})).then(() => { done = true })
+              await drain()
+              while (!done) await wait(10)
+              if ([...timers].some((timer) => timer.held)) throw new Error("timer keeps the agent alive")
+            }
+          }
+          result = pings
+        }
+        """)
+        let script = KookyShellIntegration.piStyleExtensionScript(slug: slug)
+            .replacingOccurrences(of: "export default function (pi)", with: "function extension(pi)")
+        context.evaluateScript(script)
+        context.evaluateScript("extension(pi); play(\(steps)).catch((error) => { result = [String(error)] })")
+        XCTAssertNil(exception)
+        return try XCTUnwrap(context.evaluateScript("result")?.toArray() as? [String])
+    }
+
     func testPiStyleExtensionReportsPendingToolApprovalAsAttention() {
-        // A tool waiting on approval blocks MID-turn, so `turn_end` never
-        // fires — without its own subscription the tab stays on "running"
+        // A tool waiting on approval blocks MID-turn, so the run never
+        // ends — without its own subscription the tab stays on "running"
         // while the agent is in fact waiting on the user, costing the sidebar
         // dot and the notification. Resolving hands control back to the agent,
         // so that maps straight back to running.
