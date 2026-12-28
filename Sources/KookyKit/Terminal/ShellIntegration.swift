@@ -1234,8 +1234,9 @@ enum KookyShellIntegration {
       // don't move the file, so per-turn reporting would just respawn for the
       // same id.
       pi.on("session_start", async (event, ctx) => { await reportSession(ctx); await ping("running") })
+      let pending, closed // attention ping waiting out the end of a run, see below
       pi.on("turn_start", async () => { clearTimeout(pending); await ping("running") })
-      pi.on("session_shutdown", async () => { clearTimeout(pending); await ping("ended") })
+      pi.on("session_shutdown", async () => { closed = true; clearTimeout(pending); await ping("ended") })
 
       // A turn is one model step, so turn_end can't tell when the run is over.
       // Pi 0.80.4+ says so with agent_settled; registerEntryRenderer arrived in
@@ -1244,15 +1245,18 @@ enum KookyShellIntegration {
       // automatic turn will follow; older versions don't, so wait briefly for
       // the next turn_start. The handler must not await that wait: Pi awaits
       // handlers, which would hold back the very turn_start that cancels it.
-      let pending
+      // omp can also deliver agent_end late. After the next run's turn_start,
+      // keep waiting while the agent is busy; after session_shutdown, ignore it.
       if ("\(slug)" === "pi" && typeof pi.registerEntryRenderer === "function") {
         pi.on("agent_settled", async () => { await ping("attention") })
       } else {
-        pi.on("agent_end", (event) => {
-          if (event?.willContinue) return
-          clearTimeout(pending)
-          pending = setTimeout(() => ping("attention"), 300)
+        const settle = (ctx) => {
+          pending = setTimeout(() => ctx?.isIdle?.() === false ? settle(ctx) : ping("attention"), 300)
           pending.unref?.()
+        }
+        pi.on("agent_end", (event, ctx) => {
+          clearTimeout(pending)
+          if (!closed && !event?.willContinue) settle(ctx)
         })
       }
 

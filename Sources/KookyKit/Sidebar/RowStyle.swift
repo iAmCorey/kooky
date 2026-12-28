@@ -352,6 +352,11 @@ struct KookyRenameField: View {
     let placeholder: String
     @Binding var text: String
     let onSubmit: () -> Void
+    /// Without an explicit request the popover can open with nothing focused,
+    /// so the field had to be clicked before typing (#91). Nothing hands the
+    /// focus back on close: the popover is its own window, and the main
+    /// window's first responder (the terminal) never changed.
+    @FocusState private var focused: Bool
 
     var body: some View {
         TextField(
@@ -368,7 +373,9 @@ struct KookyRenameField: View {
             .padding(.vertical, Theme.space2 + 2)
             .frame(minWidth: 220)
             .background(Theme.chromeBackground)
+            .focused($focused)
             .onSubmit(onSubmit)
+            .onAppear { focused = true }
     }
 }
 
