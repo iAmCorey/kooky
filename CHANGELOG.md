@@ -2,10 +2,12 @@
 
 Notable changes per release. Tagged commits use `vX.Y.Z` shortform.
 
-## v0.52.2 — 2026-11-29
+## v0.52.2 — 2026-12-28
 
 - Fixed: renaming a tab or workspace puts the cursor in the name field right away, so you can type the new name without clicking it first. Thanks @jimersylee for the idea and a draft implementation. (#91)
 - Fixed: Pi and Oh My Pi now notify you when the whole run is over, instead of after every step. Oh My Pi also stays quiet while it waits to retry a failed request, and so does Pi 0.80.4 or later. Thanks @kaijianding for the diagnosis and a draft fix. (#93)
+- Fixed: closing a sheet with Esc no longer stops it from opening again. After pressing Esc on New SSH Workspace, File › New SSH Workspace stopped opening it, and the sheet could pop back up on its own when the sidebar was shown again. New Worktree and the close confirmations had the same problem, so a worktree whose confirmation you closed with Esc couldn't be closed again. Thanks @kaijianding for the report, the diagnosis and a draft fix. (#88)
+- Fixed: closing a worktree while the sidebar is hidden (with ⌘⇧W, with ⌘W on its last tab, or by exiting its last shell) now brings the sidebar back and asks for confirmation instead of doing nothing.
 
 ## v0.52.1 — 2026-11-28
 
